@@ -38,6 +38,11 @@ void ss_config_defaults(SsConfig *config) {
     config->quality = 90;
     config->capture_focused = 1;
     config->settings_window = 1;
+    config->background[0] = '\0';
+    config->panel[0] = '\0';
+    config->text[0] = '\0';
+    config->accent[0] = '\0';
+    config->border[0] = '\0';
     config->error[0] = '\0';
 }
 
@@ -85,6 +90,17 @@ static void read_settings(SsConfig *config, const struct SsStatement *statement)
         ss_argument(statement, "CaptureFocused"), config->capture_focused);
     config->settings_window = ss_value_bool(
         ss_argument(statement, "SettingsWindow"), config->settings_window);
+
+    if (argument_text(statement, "Background", text, sizeof(text)))
+        snprintf(config->background, sizeof(config->background), "%s", text);
+    if (argument_text(statement, "Panel", text, sizeof(text)))
+        snprintf(config->panel, sizeof(config->panel), "%s", text);
+    if (argument_text(statement, "Text", text, sizeof(text)))
+        snprintf(config->text, sizeof(config->text), "%s", text);
+    if (argument_text(statement, "Accent", text, sizeof(text)))
+        snprintf(config->accent, sizeof(config->accent), "%s", text);
+    if (argument_text(statement, "Border", text, sizeof(text)))
+        snprintf(config->border, sizeof(config->border), "%s", text);
 }
 
 static void read_setting(SsConfig *config, const struct SsStatement *statement) {
@@ -105,6 +121,16 @@ static void read_setting(SsConfig *config, const struct SsStatement *statement) 
     } else if (strcmp(statement->target, "SettingsWindow") == 0) {
         config->settings_window = ss_value_bool(&statement->value,
                                                 config->settings_window);
+    } else if (strcmp(statement->target, "Background") == 0 && text[0]) {
+        snprintf(config->background, sizeof(config->background), "%s", text);
+    } else if (strcmp(statement->target, "Panel") == 0 && text[0]) {
+        snprintf(config->panel, sizeof(config->panel), "%s", text);
+    } else if (strcmp(statement->target, "Text") == 0 && text[0]) {
+        snprintf(config->text, sizeof(config->text), "%s", text);
+    } else if (strcmp(statement->target, "Accent") == 0 && text[0]) {
+        snprintf(config->accent, sizeof(config->accent), "%s", text);
+    } else if (strcmp(statement->target, "Border") == 0 && text[0]) {
+        snprintf(config->border, sizeof(config->border), "%s", text);
     }
 }
 

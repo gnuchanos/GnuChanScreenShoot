@@ -81,6 +81,13 @@ typedef struct SsConfig {
     /* Whether the settings window opens on Print/SysRq. */
     int settings_window;
 
+    /* UI theme colors. */
+    char background[SS_TEXT_LENGTH];
+    char panel[SS_TEXT_LENGTH];
+    char text[SS_TEXT_LENGTH];
+    char accent[SS_TEXT_LENGTH];
+    char border[SS_TEXT_LENGTH];
+
     /* The reason the last read refused, in the words to show a person. Empty
        when the file parsed. */
     char error[SS_TEXT_LENGTH * 2];

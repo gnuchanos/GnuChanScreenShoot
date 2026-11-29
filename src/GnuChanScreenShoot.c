@@ -48,6 +48,7 @@
 #include <jpeglib.h>
 #include <png.h>
 
+#include "gnuchan_lang.h"
 #include "screenshot_config.h"
 
 #define GNUCHANSCREENSHOOT_VERSION "0.1.0"
@@ -73,7 +74,7 @@ static void handle_signal(int signum) {
     s_should_stop = 1;
 }
 
-static int next_x_event(Display *display, XEvent *event) {
+static int next_x_event(Display *display, XEvent *event, int timeout_ms) {
     while (!s_should_stop) {
         if (XPending(display) > 0) {
             XNextEvent(display, event);
@@ -83,7 +84,10 @@ static int next_x_event(Display *display, XEvent *event) {
             .fd = ConnectionNumber(display),
             .events = POLLIN,
         };
-        int ready = poll(&connection, 1, 8);
+        int ready = poll(&connection, 1, timeout_ms);
+        if (ready == 0) {
+            return -1;
+        }
         if (ready < 0 && errno != EINTR) {
             fprintf(stderr, "gnuchanscreenshot: waiting for X11 events failed: %s\n",
                     strerror(errno));
@@ -114,7 +118,28 @@ typedef struct SsSelectorPalette {
     unsigned long text;
 } SsSelectorPalette;
 
-static SsSelectorPalette selector_palette(Display *display, int screen);
+static SsSelectorPalette selector_palette(Display *display, int screen,
+                                           const SsConfig *config);
+
+static unsigned long blend_color(Display *display, int screen, unsigned long from,
+                                 unsigned long to, double amount) {
+    XColor from_color = {.pixel = from};
+    XColor to_color = {.pixel = to};
+    XQueryColor(display, DefaultColormap(display, screen), &from_color);
+    XQueryColor(display, DefaultColormap(display, screen), &to_color);
+    XColor mixed;
+    mixed.red = (unsigned short)(from_color.red +
+                                 (to_color.red - from_color.red) * amount);
+    mixed.green = (unsigned short)(from_color.green +
+                                   (to_color.green - from_color.green) * amount);
+    mixed.blue = (unsigned short)(from_color.blue +
+                                  (to_color.blue - from_color.blue) * amount);
+    mixed.flags = DoRed | DoGreen | DoBlue;
+    if (XAllocColor(display, DefaultColormap(display, screen), &mixed)) {
+        return mixed.pixel;
+    }
+    return to;
+}
 
 static int screenshot_hotkey_action(KeyCode keycode, unsigned int state,
                                     KeyCode capture_keycode,
@@ -654,7 +679,10 @@ static void show_capture_feedback(Display *display, int screen,
     int width = 460;
     int height = 48;
     Window root = RootWindow(display, screen);
-    SsSelectorPalette palette = selector_palette(display, screen);
+    SsConfig theme_cfg;
+    ss_config_defaults(&theme_cfg);
+    ss_config_load_default(&theme_cfg);
+    SsSelectorPalette palette = selector_palette(display, screen, &theme_cfg);
     XSetWindowAttributes attributes;
     memset(&attributes, 0, sizeof(attributes));
     attributes.override_redirect = True;
@@ -754,6 +782,11 @@ typedef struct SsSettingsUi {
     Display *display;
     Window window;
     GC gc;
+    SsSelectorPalette palette;
+    unsigned long color_row;
+    unsigned long color_row_focused;
+    unsigned long color_border;
+    unsigned long color_value;
     int screen;
     int width;
     int height;
@@ -814,13 +847,52 @@ static int read_window_theme_color(const char *key, char out[8]) {
     return found;
 }
 
-static SsSelectorPalette selector_palette(Display *display, int screen) {
-    char background[8] = "#1a0b2e";
-    char accent[8] = "#c77dff";
-    char text[8] = "#e0c3fc";
+static int read_system_theme_palette(char bg[SS_TEXT_LENGTH], char panel[SS_TEXT_LENGTH], char text[SS_TEXT_LENGTH], char accent[SS_TEXT_LENGTH], char border[SS_TEXT_LENGTH]) {
+    typedef struct { const char *name,*bg,*panel,*text,*accent,*border; } P;
+    static const P presets[] = {
+        {"Purple","#1a0b2e","#241033","#e0c3fc","#c77dff","#7b2cbf"},
+        {"Black","#101010","#202020","#f5f5f5","#c4c4c4","#666666"},
+        {"White","#ffffff","#e8e8e8","#171717","#414141","#666666"},
+        {"Gray","#101010","#202020","#f5f5f5","#a0a0a0","#666666"},
+        {"Blue","#161e27","#27323f","#ebf0f5","#55a5ff","#5e82aa"},
+        {"Green","#17231a","#28382c","#ebf2ed","#5bd27a","#61966f"},
+        {"Orange","#271e16","#3f3127","#f5efeb","#ff9c52","#aa7e5d"},
+        {"Yellow","#252214","#3b3623","#f4f2e9","#e7c43c","#a09053"},
+        {"Red","#27181a","#3f292c","#f5eced","#ff6678","#aa666e"},
+        {"Pink","#271a20","#3f2c35","#f5edf1","#ff78b7","#aa6e8a"},
+    };
+    char path[1024]; const char *xdg=getenv("XDG_CONFIG_HOME"), *home=getenv("HOME");
+    if(xdg&&*xdg) snprintf(path,sizeof(path),"%s/GnuChanSettings/system.conf",xdg);
+    else if(home&&*home) snprintf(path,sizeof(path),"%s/.config/GnuChanSettings/system.conf",home);
+    else return 0;
+    FILE *f=fopen(path,"r"); if(!f) return 0; char line[512], name[64]="";
+    while(fgets(line,sizeof(line),f)){ char *q=line; while(*q==' '||*q=='\t')q++; if(strncmp(q,"ThemeColor",10)!=0) continue; char *eq=strchr(q,'='); if(!eq) continue; char *v=eq+1; while(*v==' '||*v=='\t'||*v=='"'||*v=='\'')v++; size_t n=strcspn(v," \t\r\n\"'#;,"); if(n>0&&n<sizeof(name)){memcpy(name,v,n);name[n]='\0';} break; }
+    fclose(f);
+    if(!name[0]) return 0;
+    for(size_t i=0;i<sizeof(presets)/sizeof(presets[0]);i++){ if(strcmp(presets[i].name,name)!=0) continue;
+        snprintf(bg,SS_TEXT_LENGTH,"%s",presets[i].bg); snprintf(panel,SS_TEXT_LENGTH,"%s",presets[i].panel);
+        snprintf(text,SS_TEXT_LENGTH,"%s",presets[i].text); snprintf(accent,SS_TEXT_LENGTH,"%s",presets[i].accent);
+        snprintf(border,SS_TEXT_LENGTH,"%s",presets[i].border); return 1; }
+    return 0;
+}
+
+static SsSelectorPalette selector_palette(Display *display, int screen,
+                                           const SsConfig *config) {
+    char background[SS_TEXT_LENGTH] = "#1a0b2e";
+    char accent[SS_TEXT_LENGTH] = "#c77dff";
+    char text[SS_TEXT_LENGTH] = "#e0c3fc";
+    char panel[SS_TEXT_LENGTH] = "#241033";
+    char border[SS_TEXT_LENGTH] = "#7b2cbf";
+
+    /* WM theme fallback, then centralized GnuChanSettings ThemeColor override */
     read_window_theme_color("BackgroundColor", background);
     read_window_theme_color("set_active_window_border_color", accent);
     read_window_theme_color("ForegroundColor", text);
+    if (config && config->background[0]) snprintf(background, sizeof(background), "%s", config->background);
+    if (config && config->accent[0]) snprintf(accent, sizeof(accent), "%s", config->accent);
+    if (config && config->text[0]) snprintf(text, sizeof(text), "%s", config->text);
+    read_system_theme_palette(background, panel, text, accent, border);
+
     Colormap colormap = DefaultColormap(display, screen);
     XColor value, exact;
     SsSelectorPalette palette = {
@@ -849,23 +921,23 @@ static void ss_settings_draw_text(SsSettingsUi *ui, int x, int y,
 
 static void ss_settings_draw_button(SsSettingsUi *ui, int x, int width,
                                     const char *label) {
-    XSetForeground(ui->display, ui->gc, 0x65428a);
+    XSetForeground(ui->display, ui->gc, ui->color_border);
     XFillRectangle(ui->display, ui->window, ui->gc, x,
                    SS_SETTINGS_BUTTON_Y, (unsigned int)width, 44);
-    XSetForeground(ui->display, ui->gc, 0x9871b5);
+    XSetForeground(ui->display, ui->gc, ui->palette.accent);
     XDrawRectangle(ui->display, ui->window, ui->gc, x,
                    SS_SETTINGS_BUTTON_Y, (unsigned int)(width - 1), 43);
-    XSetForeground(ui->display, ui->gc, 0xf5eaff);
+    XSetForeground(ui->display, ui->gc, ui->palette.text);
     int text_x = x + (width - (int)strlen(label) * 6) / 2;
     XDrawString(ui->display, ui->window, ui->gc, text_x,
                 SS_SETTINGS_BUTTON_Y + 27, label, (int)strlen(label));
 }
 
 static void ss_settings_redraw(SsSettingsUi *ui) {
-    XSetForeground(ui->display, ui->gc, 0x21102f);
+    XSetForeground(ui->display, ui->gc, ui->palette.background);
     XFillRectangle(ui->display, ui->window, ui->gc, 0, 0,
                    (unsigned int)ui->width, (unsigned int)ui->height);
-    XSetForeground(ui->display, ui->gc, 0xb98aff);
+    XSetForeground(ui->display, ui->gc, ui->palette.accent);
     const char *title = ui->capture_mode
                             ? "GnuChanScreenShoot capture"
                             : "GnuChanScreenShoot settings";
@@ -892,16 +964,17 @@ static void ss_settings_redraw(SsSettingsUi *ui) {
     for (int i = 0; i < 5; i++) {
         int y = yy + i * SS_SETTINGS_ROW_STEP;
         XSetForeground(ui->display, ui->gc,
-                       i == ui->focused_field ? 0x392150 : 0x2b1740);
+                       i == ui->focused_field ? ui->color_row_focused
+                                              : ui->color_row);
         XFillRectangle(ui->display, ui->window, ui->gc, 20, y - 22, 580, 44);
-        XSetForeground(ui->display, ui->gc, 0x65428a);
+        XSetForeground(ui->display, ui->gc, ui->color_border);
         XDrawRectangle(ui->display, ui->window, ui->gc, 20, y - 22, 579, 43);
-        ss_settings_draw_text(ui, 34, y, labels[i], 0xf5eaff);
+        ss_settings_draw_text(ui, 34, y, labels[i], ui->palette.text);
         if (i == 2) {
             snprintf(line, sizeof(line), "%d", ui->quality);
-            ss_settings_draw_text(ui, 360, y, line, 0xd8c8ed);
+            ss_settings_draw_text(ui, 360, y, line, ui->color_value);
         } else {
-            ss_settings_draw_text(ui, 340, y, values[i], 0xd8c8ed);
+            ss_settings_draw_text(ui, 340, y, values[i], ui->color_value);
         }
     }
 
@@ -971,6 +1044,25 @@ static int ss_settings_save(SsSettingsUi *ui) {
             ui->capture_focused ? "True" : "False");
     fprintf(f, "SettingsWindow = %s\n",
             ui->settings_window ? "True" : "False");
+    char bg[SS_TEXT_LENGTH] = "#1a0b2e";
+    char panel[SS_TEXT_LENGTH] = "#241033";
+    char text[SS_TEXT_LENGTH] = "#e0c3fc";
+    char accent[SS_TEXT_LENGTH] = "#c77dff";
+    char border[SS_TEXT_LENGTH] = "#7b2cbf";
+    read_window_theme_color("BackgroundColor", bg);
+    read_window_theme_color("set_active_window_border_color", accent);
+    read_window_theme_color("ForegroundColor", text);
+    read_window_theme_color("set_inactive_window_border_color", border);
+    if (ui->config.background[0]) snprintf(bg, sizeof(bg), "%s", ui->config.background);
+    if (ui->config.panel[0]) snprintf(panel, sizeof(panel), "%s", ui->config.panel);
+    if (ui->config.text[0]) snprintf(text, sizeof(text), "%s", ui->config.text);
+    if (ui->config.accent[0]) snprintf(accent, sizeof(accent), "%s", ui->config.accent);
+    if (ui->config.border[0]) snprintf(border, sizeof(border), "%s", ui->config.border);
+    fprintf(f, "Background = \"%s\"\n", bg);
+    fprintf(f, "Panel = \"%s\"\n", panel);
+    fprintf(f, "Text = \"%s\"\n", text);
+    fprintf(f, "Accent = \"%s\"\n", accent);
+    fprintf(f, "Border = \"%s\"\n", border);
     int ok = fflush(f) == 0 && fsync(fileno(f)) == 0;
     if (fclose(f) != 0) {
         ok = 0;
@@ -989,7 +1081,10 @@ static Window select_window(Display *display, Window root, Window settings) {
     Window settings_root = root_child(display, settings);
     Cursor cursor = XCreateFontCursor(display, XC_crosshair);
     int screen = DefaultScreen(display);
-    SsSelectorPalette palette = selector_palette(display, screen);
+    SsConfig theme_cfg;
+    ss_config_defaults(&theme_cfg);
+    ss_config_load_default(&theme_cfg);
+    SsSelectorPalette palette = selector_palette(display, screen, &theme_cfg);
     int prompt_width = 320;
     XSetWindowAttributes prompt_attributes;
     memset(&prompt_attributes, 0, sizeof(prompt_attributes));
@@ -1038,8 +1133,12 @@ static Window select_window(Display *display, Window root, Window settings) {
     int done = 0;
     while (!done && !s_should_stop) {
         XEvent event;
-        if (!next_x_event(display, &event)) {
+        int ev = next_x_event(display, &event, 100);
+        if (ev == 0) {
             break;
+        }
+        if (ev < 0) {
+            continue;
         }
         if (event.type == Expose && event.xexpose.window == prompt) {
             GC gc = XCreateGC(display, prompt, 0, NULL);
@@ -1105,7 +1204,10 @@ static int select_region(Display *display, Window root, int screen,
     XSetWindowAttributes attributes;
     memset(&attributes, 0, sizeof(attributes));
     attributes.override_redirect = True;
-    SsSelectorPalette palette = selector_palette(display, screen);
+    SsConfig theme_cfg;
+    ss_config_defaults(&theme_cfg);
+    ss_config_load_default(&theme_cfg);
+    SsSelectorPalette palette = selector_palette(display, screen, &theme_cfg);
     attributes.background_pixel = palette.accent;
     Window overlay = XCreateWindow(
         display, root, 0, 0, (unsigned int)screen_width,
@@ -1156,8 +1258,12 @@ static int select_region(Display *display, Window root, int screen,
     int selected = 0;
     while (!s_should_stop) {
         XEvent event;
-        if (!next_x_event(display, &event)) {
+        int ev = next_x_event(display, &event, 100);
+        if (ev == 0) {
             break;
+        }
+        if (ev < 0) {
+            continue;
         }
         if (event.type == MotionNotify) {
             coalesce_region_motion_events(display, &event);
@@ -1285,6 +1391,31 @@ static int run_settings_window(Display *display, int screen,
     ui.capture_mode = capture_mode;
     ui.focused_field = 0;
     ui.initial_target = initial_target;
+    ui.palette = selector_palette(display, screen, &ui.config);
+    ui.color_row = blend_color(display, screen, ui.palette.background,
+                               ui.palette.accent, 0.12);
+    ui.color_row_focused = blend_color(display, screen, ui.palette.background,
+                                       ui.palette.accent, 0.22);
+    {
+        Colormap colormap = DefaultColormap(display, screen);
+        XColor value, exact;
+        unsigned long border = ui.palette.accent;
+        unsigned long panel = ui.color_row;
+        if (ui.config.border[0] &&
+            XAllocNamedColor(display, colormap, ui.config.border, &value, &exact)) {
+            border = value.pixel;
+        }
+        if (ui.config.panel[0] &&
+            XAllocNamedColor(display, colormap, ui.config.panel, &value, &exact)) {
+            panel = value.pixel;
+        }
+        ui.color_row = panel;
+        ui.color_border = border;
+        ui.color_row_focused = blend_color(display, screen, ui.color_row,
+                                           ui.palette.accent, 0.18);
+    }
+    ui.color_value = blend_color(display, screen, ui.palette.text,
+                                 ui.palette.background, 0.20);
 
     ui.window = XCreateSimpleWindow(display, root, x, y,
                                     (unsigned int)width, (unsigned int)height,
@@ -1497,6 +1628,7 @@ static int run_settings_window(Display *display, int screen,
 /* --- the program ---------------------------------------------------------- */
 
 int main(int argc, char **argv) {
+    gnuchan_lang_init();
     int do_once = 0;
     int do_settings = 0;
     int do_capture = 0;
@@ -1604,32 +1736,34 @@ int main(int argc, char **argv) {
     s_grab_error = 0;
     XSetErrorHandler(error_handler);
 
+    int grab_alt_p = 0;
+    int grab_shift_alt_p = 0;
+    int grab_print = 0;
+    time_t last_grab_retry = 0;
+
     /* NumLock and CapsLock alter X11's modifier state even when they are not
        part of the shortcut. Grab every lock-state variant so the keys remain
-       reliable regardless of the user's keyboard state. */
-    int grab_alt_p = grab_key_variants(display, kc_p, Mod1Mask, root);
-    int grab_shift_alt_p =
+       reliable regardless of the user's keyboard state. If another program
+       holds a key, keep running and retry: exiting makes every hotkey dead. */
+    grab_alt_p = grab_key_variants(display, kc_p, Mod1Mask, root);
+    grab_shift_alt_p =
         grab_key_variants(display, kc_p, Mod1Mask | ShiftMask, root);
-    int grab_print = config.settings_window
-                         ? grab_key_variants(display, kc_print, 0, root)
-                         : 0;
+    grab_print = config.settings_window
+                     ? grab_key_variants(display, kc_print, 0, root)
+                     : 0;
+    last_grab_retry = time(NULL);
 
-    if (grab_alt_p == 0 && grab_shift_alt_p == 0) {
-        fprintf(stderr,
-                "gnuchanscreenshot: could not grab Alt+P or Shift+Alt+P; "
-                "another program may hold both shortcuts\n");
-        XCloseDisplay(display);
-        return 1;
-    }
     if (grab_alt_p == 0 || grab_shift_alt_p == 0) {
         fprintf(stderr,
-                "gnuchanscreenshot: one screenshot shortcut could not be "
-                "grabbed; X error %d\n", s_grab_error);
+                "gnuchanscreenshot: screenshot hotkeys not fully grabbed "
+                "(Alt+P=%d Shift+Alt+P=%d, X error %d); will keep retrying\n",
+                grab_alt_p, grab_shift_alt_p, s_grab_error);
     }
     if (config.settings_window && grab_print == 0) {
         fprintf(stderr,
                 "gnuchanscreenshot: Print could not be grabbed; another "
-                "program may own that key (X error %d)\n", s_grab_error);
+                "program may own that key (X error %d); will keep retrying\n",
+                s_grab_error);
     }
 
     /* Signals let the session end the daemon cleanly. */
@@ -1643,8 +1777,38 @@ int main(int argc, char **argv) {
 
     while (!s_should_stop) {
         XEvent event;
-        if (!next_x_event(display, &event)) {
+        int ev = next_x_event(display, &event, 2000);
+        if (ev == 0) {
             break;
+        }
+        if (ev < 0) {
+            time_t now = time(NULL);
+            if (now - last_grab_retry >= 3) {
+                last_grab_retry = now;
+                if (grab_alt_p == 0) {
+                    grab_alt_p = grab_key_variants(display, kc_p, Mod1Mask, root);
+                }
+                if (grab_shift_alt_p == 0) {
+                    grab_shift_alt_p = grab_key_variants(display, kc_p,
+                                                         Mod1Mask | ShiftMask,
+                                                         root);
+                }
+                if (config.settings_window && grab_print == 0) {
+                    grab_print = grab_key_variants(display, kc_print, 0, root);
+                }
+                if (grab_alt_p && grab_shift_alt_p &&
+                    (!config.settings_window || grab_print)) {
+                    /* All grabbed. */
+                } else {
+                    fprintf(stderr,
+                            "gnuchanscreenshot: hotkey grab retry "
+                            "(Alt+P=%d Shift+Alt+P=%d Print=%d, X error %d)\n",
+                            grab_alt_p, grab_shift_alt_p, grab_print,
+                            s_grab_error);
+                }
+                XFlush(display);
+            }
+            continue;
         }
 
         if (event.type == KeyPress) {
@@ -1653,6 +1817,11 @@ int main(int argc, char **argv) {
 
             int capture_action = screenshot_hotkey_action(
                 code, state, kc_p, config.capture_focused);
+            if (code == kc_p && (state & Mod1Mask)) {
+                fprintf(stderr,
+                        "gnuchanscreenshot: hotkey Alt+%sP received (action=%d)\n",
+                        (state & ShiftMask) ? "Shift+" : "", capture_action);
+            }
             if (capture_action != SS_SELECT_NONE) {
                 /* XGrabKey activates a temporary keyboard grab for this press. */
                 XUngrabKeyboard(display, CurrentTime);
@@ -1688,7 +1857,18 @@ int main(int argc, char **argv) {
                 }
                 SsConfig fresh;
                 if (ss_config_load_default(&fresh) == 0) {
+                    int old_settings_window = config.settings_window;
                     config = fresh;
+                    if (config.settings_window && !old_settings_window) {
+                        grab_print = grab_key_variants(display, kc_print, 0, root);
+                    } else if (!config.settings_window && old_settings_window) {
+                        for (unsigned int variant = 0; variant < 8; variant++) {
+                            XUngrabKey(display, kc_print,
+                                       hotkey_modifier_mask(0, variant), root);
+                        }
+                        grab_print = 0;
+                    }
+                    XFlush(display);
                 }
                 continue;
             }
@@ -1703,7 +1883,18 @@ int main(int argc, char **argv) {
                    takes effect at once. */
                 SsConfig fresh;
                 if (ss_config_load_default(&fresh) == 0) {
+                    int old_settings_window = config.settings_window;
                     config = fresh;
+                    if (config.settings_window && !old_settings_window) {
+                        grab_print = grab_key_variants(display, kc_print, 0, root);
+                    } else if (!config.settings_window && old_settings_window) {
+                        for (unsigned int variant = 0; variant < 8; variant++) {
+                            XUngrabKey(display, kc_print,
+                                       hotkey_modifier_mask(0, variant), root);
+                        }
+                        grab_print = 0;
+                    }
+                    XFlush(display);
                 }
                 continue;
             }

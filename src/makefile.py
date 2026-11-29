@@ -48,11 +48,13 @@ CONFIG_DIR_NAME = "GnuChanScreenShoot"
 CONFIG_FILE_NAME = "GnuChanScreenShoot.conf"
 
 SOURCES = (
+    "gnuchan_lang.c",
     "screenshot_config.c",
     "ss_parser.c",
     "GnuChanScreenShoot.c",
 )
 HEADERS = (
+    "gnuchan_lang.h",
     "screenshot_config.h",
     "ss_parser.h",
 )
